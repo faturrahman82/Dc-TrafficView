@@ -6,3 +6,9 @@ dist/
 *.log
 .DS_Store
 Thumbs.db
+__pycache__/
+*.py[cod]
+collector/.venv/
+
+# Backup database (berisi data dan hash password)
+backups/
