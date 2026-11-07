@@ -1,50 +1,81 @@
-import { createContext, useContext, useEffect, useState } from 'react'
-
-// Akun dummy (nanti diganti autentikasi backend + MySQL)
-const DEFAULT_USERS = [
-  { id: 1, nip: '198703152010', name: 'Andi Pratama', username: 'admin', email: 'andi@dctv.local', role: 'Administrator', status: 'Aktif', password: 'admin123', primary: true },
-  { id: 2, nip: '199105222015', name: 'Sinta Dewi', username: 'operator', email: 'sinta@dctv.local', role: 'Operator', status: 'Aktif', password: 'operator123' },
-  { id: 3, nip: '198811302012', name: 'Budi Santoso', username: 'manajer', email: 'budi@dctv.local', role: 'Manajer', status: 'Aktif', password: 'manajer123' },
-]
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { api, jsonBody } from '../lib/api'
 
 const AuthCtx = createContext(null)
-const load = (store, key, fallback) => {
-  try { const v = store.getItem(key); return v ? JSON.parse(v) : fallback } catch { return fallback }
-}
-const save = (store, key, v) => { try { store.setItem(key, JSON.stringify(v)) } catch { /* abaikan */ } }
 
 export function AuthProvider({ children }) {
-  const [users, setUsers] = useState(() => load(localStorage, 'dctv-users', DEFAULT_USERS))
-  const [userId, setUserId] = useState(() => load(sessionStorage, 'dctv-session', null))
+  const [user, setUser] = useState(null)
+  const [users, setUsers] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
 
-  useEffect(() => save(localStorage, 'dctv-users', users), [users])
-  useEffect(() => save(sessionStorage, 'dctv-session', userId), [userId])
+  useEffect(() => {
+    let active = true
+    api('/api/auth/me')
+      .then(async ({ user: current }) => {
+        if (!active) return
+        setUser(current)
+        const { users: list } = await api('/api/users')
+        if (active) setUsers(list)
+      })
+      .catch((e) => { if (active && e.status !== 401) setError(e.message) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [])
 
-  const user = users.find((u) => u.id === userId) || null
-
-  function login(username, password) {
-    const u = users.find((x) => x.username.toLowerCase() === username.trim().toLowerCase() && x.password === password)
-    if (!u) return { ok: false, message: 'Nama pengguna atau kata sandi salah.' }
-    if (u.status !== 'Aktif') return { ok: false, message: 'Akun ini sedang nonaktif. Hubungi administrator.' }
-    setUserId(u.id)
-    return { ok: true }
+  async function login(username, password) {
+    try {
+      const { user: current } = await api('/api/auth/login', { method: 'POST', body: jsonBody({ username, password }) })
+      setUser(current)
+      setError('')
+      try {
+        const { users: list } = await api('/api/users')
+        setUsers(list)
+      } catch (e) {
+        setUsers([])
+        setError(e.message)
+      }
+      return { ok: true }
+    } catch (e) { return { ok: false, message: e.message } }
   }
-  const logout = () => setUserId(null)
 
-  function saveUser(data) {
-    const taken = users.find((u) => u.username.toLowerCase() === data.username.toLowerCase() && u.id !== data.id)
-    if (taken) return { ok: false, message: 'Nama pengguna sudah dipakai.' }
-    if (data.id) setUsers((us) => us.map((u) => (u.id === data.id ? { ...u, ...data, password: data.password || u.password } : u)))
-    else setUsers((us) => [...us, { ...data, id: Math.max(0, ...us.map((u) => u.id)) + 1 }])
-    return { ok: true }
+  async function logout() {
+    try { await api('/api/auth/logout', { method: 'POST' }) } catch (e) {
+      setError(e.message)
+    } finally {
+      setUser(null)
+      setUsers([])
+    }
   }
-  const deleteUser = (id) => setUsers((us) => us.filter((u) => u.id !== id || u.primary))
 
-  const canEdit = user?.role === 'Administrator'
-  return (
-    <AuthCtx.Provider value={{ user, users, login, logout, saveUser, deleteUser, canEdit }}>
-      {children}
-    </AuthCtx.Provider>
-  )
+  async function saveUser(data) {
+    const editing = Boolean(data.id)
+    const payload = { ...data }
+    delete payload.id
+    delete payload.primary
+    try {
+      const path = editing ? '/api/users/' + data.id : '/api/users'
+      const result = await api(path, { method: editing ? 'PUT' : 'POST', body: jsonBody(payload) })
+      const next = result.user
+      setUsers((list) => editing ? list.map((u) => u.id === next.id ? next : u) : [...list, next])
+      if (user?.id === next.id) setUser(next)
+      return { ok: true }
+    } catch (e) { return { ok: false, message: e.message } }
+  }
+
+  async function deleteUser(id) {
+    try {
+      await api('/api/users/' + id, { method: 'DELETE' })
+      setUsers((list) => list.filter((u) => u.id !== id))
+      return { ok: true }
+    } catch (e) { return { ok: false, message: e.message } }
+  }
+
+  const value = useMemo(() => ({
+    user, users, loading, error, login, logout, saveUser, deleteUser,
+    canEdit: user?.role === 'Administrator',
+  }), [user, users, loading, error])
+  return <AuthCtx.Provider value={value}>{children}</AuthCtx.Provider>
 }
+
 export const useAuth = () => useContext(AuthCtx)

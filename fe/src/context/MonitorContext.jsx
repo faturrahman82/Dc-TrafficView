@@ -1,166 +1,152 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { SERVER, sampleAt } from '../lib/series'
-
-/*
-  Pusat status monitoring (dummy). SEMUA halaman membaca dari sini:
-  - status: 'menunggu' | 'terbaru' | 'kedaluwarsa' | 'terputus'
-  - buffer: sampel per detik 30 menit terakhir (null = tidak ada data)
-  Mode simulasi (sim) meniru kondisi backend/agen. Nanti diganti Socket.IO.
-*/
-const BUF = 1800
-const STALE_SEC = 5
-const LAG = 1 // jeda agen → tampilan (detik)
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { io } from 'socket.io-client'
+import { api, jsonBody } from '../lib/api'
+import { queryKeys } from '../lib/queryClient'
+import { DEFAULT_STATUS_THRESHOLDS, effectiveFreshMs } from '../lib/monitoring'
 
 const MonitorCtx = createContext(null)
-const nowSec = () => Math.floor(Date.now() / 1000)
+const EMPTY_THRESHOLDS = { cpu: { warn: 80, crit: 90 }, ram: { warn: 80, crit: 90 }, disk: { warn: 80, crit: 90 } }
 
-function initialEvents() {
-  const day = 86400e3
-  const base = Date.now()
-  const at = (d, h, m, s) => {
-    const x = new Date(base - d * day + 7 * 3600e3)
-    return Date.UTC(x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate(), h - 7, m, s)
-  }
-  return [
-    { id: 1, t: at(1, 13, 48, 12), type: 'pulih', title: 'Pengumpulan pulih', desc: 'Koneksi agen kembali normal setelah 8 detik.' },
-    { id: 2, t: at(1, 13, 48, 4), type: 'gagal', title: 'Pengumpulan gagal', desc: 'Agen tidak merespons permintaan pengukuran.' },
-    { id: 3, t: at(1, 9, 16, 22), type: 'info', title: 'Sampel ditolak – counter direset', desc: 'Counter interface eth0 lebih kecil dari sampel sebelumnya.' },
-    { id: 4, t: at(2, 16, 5, 40), type: 'info', title: 'Konfigurasi diubah', desc: 'Interval pengumpulan diubah menjadi 1 detik.' },
-  ]
+function liveStatus(source, now, { freshMs, staleMs }) {
+  if (!source.lastReceivedAt) return 'menunggu'
+  const age = Math.max(0, now - Date.parse(source.lastReceivedAt))
+  if (age <= effectiveFreshMs(source.provider, { freshMs, staleMs })) return source.runtimeState === 'stopped' ? 'berhenti' : source.runtimeState === 'offline' ? 'offline' : 'terbaru'
+  if (age <= staleMs) return 'kedaluwarsa'
+  return 'terputus'
+}
+
+async function patchQuery(queryClient, queryKey, update) {
+  const wasFetching = queryClient.getQueryState(queryKey)?.fetchStatus === 'fetching'
+  await queryClient.cancelQueries({ queryKey })
+  queryClient.setQueryData(queryKey, update)
+  if (wasFetching) queryClient.invalidateQueries({ queryKey, refetchType: 'active' })
 }
 
 export function MonitorProvider({ children }) {
-  const [sim, setSim] = useState('menunggu')
-  const [tick, setTick] = useState(0)
-  const [toast, setToast] = useState(null)
-  const [events, setEvents] = useState(initialEvents)
-  const [thresholds, setThresholds] = useState({
-    cpu: { warn: 80, crit: 90 },
-    ram: { warn: 80, crit: 90 },
-    disk: { warn: 80, crit: 90 },
+  const queryClient = useQueryClient()
+  const [tick, setTick] = useState(Date.now())
+  const [socketConnected, setSocketConnected] = useState(false)
+  const [socketError, setSocketError] = useState('')
+
+  const overviewQuery = useQuery({ queryKey: queryKeys.overview, queryFn: ({ signal }) => api('/api/overview', { signal }) })
+  const thresholdsQuery = useQuery({ queryKey: queryKeys.thresholds, queryFn: ({ signal }) => api('/api/settings/thresholds', { signal }) })
+  const racksQuery = useQuery({ queryKey: queryKeys.racks, queryFn: ({ signal }) => api('/api/racks', { signal }) })
+  const eventsQuery = useQuery({ queryKey: queryKeys.events, queryFn: ({ signal }) => api('/api/events?limit=100', { signal }) })
+
+  const statusThresholdsQuery = useQuery({ queryKey: queryKeys.statusThresholds, queryFn: ({ signal }) => api('/api/settings/status-thresholds', { signal }) })
+  const saveStatusThresholds = useMutation({
+    mutationFn: (statusThresholds) => api('/api/settings/status-thresholds', { method: 'PUT', body: jsonBody({ statusThresholds }) }),
+    onSuccess: ({ statusThresholds }) => queryClient.setQueryData(queryKeys.statusThresholds, { statusThresholds }),
   })
-  const [source, setSource] = useState({ name: SERVER.name, iface: SERVER.iface, fs: SERVER.fs })
+  const registerSource = useMutation({
+    mutationFn: (source) => api('/api/sources', { method: 'POST', body: jsonBody(source) }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.overview })
+      queryClient.invalidateQueries({ queryKey: queryKeys.racks })
+    },
+  })
+  const saveThresholds = useMutation({
+    mutationFn: (thresholds) => api('/api/settings/thresholds', { method: 'PUT', body: jsonBody({ thresholds }) }),
+    onSuccess: ({ thresholds }) => queryClient.setQueryData(queryKeys.thresholds, { thresholds }),
+  })
+  const saveRack = useMutation({
+    mutationFn: ({ sourceId, metadata }) => api(`/api/racks/${encodeURIComponent(sourceId)}`, { method: 'PUT', body: jsonBody(metadata) }),
+    onSuccess: (updated, { sourceId }) => queryClient.setQueryData(queryKeys.racks, (current) => ({
+      racks: (current?.racks || []).map((rack) => rack.sourceId === sourceId ? { ...rack, ...updated } : rack),
+    })),
+  })
 
-  const buf = useRef([]) // [{t(ms), cpu,...} | {t, gap:true}]
-  const lastT = useRef(null) // detik sampel terakhir yang diproses
-  const lastAt = useRef(null) // ms sampel valid terakhir
-  const connected = useRef(true)
-  const outages = useRef([]) // [{from,to}] detik
-  const rejected = useRef(0)
-  const prevStatus = useRef('menunggu')
-  const downSince = useRef(null)
-
-  // mulai: menunggu data 2,5 detik lalu data masuk
   useEffect(() => {
-    const id = setTimeout(() => setSim((s) => (s === 'menunggu' ? 'normal' : s)), 2500)
-    return () => clearTimeout(id)
-  }, [])
-
-  useEffect(() => {
-    function step() {
-      const target = nowSec() - LAG
-      if (sim === 'menunggu') {
-        buf.current = []; lastT.current = null; lastAt.current = null
-      } else {
-        connected.current = sim !== 'terputus'
-        if (lastT.current == null) {
-          // data awal (REST): isi 30 menit terakhir
-          lastT.current = target - BUF
+    const socket = io({ path: '/socket.io', withCredentials: true, reconnection: true })
+    socket.on('connect', () => {
+      setSocketConnected(true)
+      setSocketError('')
+      queryClient.invalidateQueries({ queryKey: queryKeys.overview })
+      queryClient.invalidateQueries({ queryKey: queryKeys.thresholds })
+      queryClient.invalidateQueries({ queryKey: queryKeys.racks })
+      queryClient.invalidateQueries({ queryKey: queryKeys.events })
+    })
+    socket.on('disconnect', () => setSocketConnected(false))
+    socket.on('connect_error', (error) => {
+      setSocketConnected(false)
+      if (error.message === 'unauthorized') setSocketError('Sesi berakhir. Silakan masuk kembali.')
+    })
+    socket.on('metrics:update', (updated) => {
+      patchQuery(queryClient, queryKeys.overview, (current) => {
+        const sources = current?.sources || []
+        return {
+          ...(current || { alerts: [] }),
+          sources: sources.some((item) => item.id === updated.id)
+            ? sources.map((item) => item.id === updated.id ? updated : item)
+            : [...sources, updated],
         }
-        const out = outages.current
-        if (sim !== 'normal') {
-          const cur = out[out.length - 1]
-          if (!cur || cur.to != null) out.push({ from: lastT.current + 1, to: null })
-        } else {
-          const cur = out[out.length - 1]
-          if (cur && cur.to == null) cur.to = lastT.current
-        }
-        for (let t = lastT.current + 1; t <= target; t++) {
-          const s = sim === 'normal' ? sampleAt(t, out.filter((o) => o.to != null)) : null
-          buf.current.push(s ? { t: t * 1000, ...s } : { t: t * 1000, gap: true })
-          if (s) lastAt.current = t * 1000
-        }
-        lastT.current = target
-        if (buf.current.length > BUF) buf.current = buf.current.slice(-BUF)
-      }
-      setTick((x) => x + 1)
-    }
-    step()
-    const id = setInterval(step, 1000)
-    return () => clearInterval(id)
-  }, [sim])
+      })
+    })
+    socket.on('alert:update', (updated) => {
+      patchQuery(queryClient, queryKeys.overview, (current) => {
+        if (!current) return current
+        const alerts = current.alerts || []
+        return { ...current, alerts: updated.state === 'resolved'
+          ? alerts.filter((item) => item.id !== updated.id)
+          : [updated, ...alerts.filter((item) => item.id !== updated.id)] }
+      })
+    })
+    socket.on('event:new', (event) => {
+      patchQuery(queryClient, queryKeys.events, (current) => ({
+        events: [event, ...(current?.events || []).filter((item) => item.id !== event.id)].slice(0, 100),
+      }))
+    })
+    socket.on('security:update', (update) => {
+      patchQuery(queryClient, queryKeys.racks, (current) => ({
+        racks: (current?.racks || []).map((rack) => rack.sourceId === update.sourceId
+          ? { ...rack, security: { checkedAt: update.checkedAt, checks: update.checks } }
+          : rack),
+      }))
+    })
+    socket.on('source:status', (status) => {
+      patchQuery(queryClient, queryKeys.overview, (current) => current ? ({
+        ...current,
+        sources: (current.sources || []).map((item) => item.id === status.id
+          ? { ...item, ...status }
+          : item),
+      }) : current)
+    })
 
-  const now = Date.now()
-  let status
-  if (lastAt.current == null) status = 'menunggu'
-  else if (!connected.current) status = 'terputus'
-  else if ((now - lastAt.current) / 1000 > STALE_SEC) status = 'kedaluwarsa'
-  else status = 'terbaru'
-  const age = lastAt.current == null ? null : Math.max(0, Math.round((now - lastAt.current) / 1000))
+    const clock = setInterval(() => setTick(Date.now()), 1000)
+    return () => { clearInterval(clock); socket.disconnect() }
+  }, [queryClient])
 
-  // catat perubahan status → kejadian sistem + toast pulih
-  useEffect(() => {
-    const prev = prevStatus.current
-    if (prev === status) return
-    prevStatus.current = status
-    const add = (e) => setEvents((ev) => [{ id: Date.now() + Math.random(), t: Date.now(), ...e }, ...ev].slice(0, 50))
-    if (status === 'terputus') {
-      downSince.current ??= Date.now()
-      add({ type: 'gagal', title: 'Pengumpulan gagal', desc: 'Koneksi real-time ke server terputus.' })
-    } else if (status === 'kedaluwarsa') {
-      downSince.current ??= lastAt.current ?? Date.now()
-      add({ type: 'warn', title: 'Data kedaluwarsa', desc: `Tidak ada pengukuran baru lebih dari ${STALE_SEC} detik.` })
-    } else if (status === 'terbaru') {
-      if (prev === 'terputus' || prev === 'kedaluwarsa') {
-        const dur = downSince.current ? Math.max(1, Math.round((Date.now() - downSince.current) / 1000)) : 0
-        add({ type: 'pulih', title: 'Pengumpulan pulih', desc: `Koneksi agen kembali normal setelah ${dur} detik.` })
-        setToast({ id: Date.now(), title: 'Pengumpulan pulih', desc: 'Data kembali terbaru. Celah selama gangguan ditandai "Tidak ada data".' })
-      } else if (prev === 'menunggu') {
-        add({ type: 'info', title: 'Data pertama diterima', desc: 'Pengumpulan dari agen berjalan.' })
-      }
-      downSince.current = null
-    }
-  }, [status])
+  const sources = overviewQuery.data?.sources || []
+  const statusThresholds = statusThresholdsQuery.data?.statusThresholds || DEFAULT_STATUS_THRESHOLDS
+  const currentSources = useMemo(() => sources.map((source) => ({ ...source, status: liveStatus(source, tick, statusThresholds) })), [sources, tick, statusThresholds])
+  const thresholds = thresholdsQuery.data?.thresholds || EMPTY_THRESHOLDS
+  const level = (metric, value) => {
+    if (value == null) return 'normal'
+    const threshold = thresholds[metric]
+    if (!threshold) return 'normal'
+    return value >= threshold.crit ? 'crit' : value >= threshold.warn ? 'warn' : 'normal'
+  }
+  const loading = overviewQuery.isPending || thresholdsQuery.isPending || racksQuery.isPending || eventsQuery.isPending
+  const error = socketError || [overviewQuery, thresholdsQuery, racksQuery, eventsQuery].find((query) => query.error)?.error?.message || ''
 
-  useEffect(() => {
-    if (!toast) return
-    const id = setTimeout(() => setToast(null), 5000)
-    return () => clearTimeout(id)
-  }, [toast])
-
-  const value = useMemo(() => {
-    const samples = buf.current
-    const valid = samples.filter((s) => !s.gap)
-    const latest = valid.length ? valid[valid.length - 1] : null
-    const win = (sec) => samples.slice(-sec)
-    const avg = (key, sec) => {
-      const v = win(sec).filter((s) => !s.gap)
-      return v.length ? v.reduce((a, s) => a + s[key], 0) / v.length : null
-    }
-    const last30 = samples.length
-    const complete = valid.length
-    return {
-      status, sim, setSim, age, lastAt: lastAt.current, now,
-      samples, latest, win, avg,
-      quality: {
-        age,
-        lag: latest ? 1.2 + ((latest.t / 1000) % 5) / 10 : null,
-        complete, expected: BUF, filled: last30,
-        rejected: rejected.current,
-      },
-      outages: outages.current.map((o) => ({ from: o.from, to: o.to ?? lastT.current })),
-      events, addEvent: (e) => setEvents((ev) => [{ id: Date.now(), t: Date.now(), ...e }, ...ev]),
-      thresholds, setThresholds, source, setSource,
-      toast, setToast,
-      level: (key, v) => {
-        const th = thresholds[key]
-        if (!th || v == null) return 'normal'
-        return v >= th.crit ? 'crit' : v >= th.warn ? 'warn' : 'normal'
-      },
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick, status, events, thresholds, source, toast, sim])
-
+  const value = useMemo(() => ({
+    sources: currentSources,
+    racks: racksQuery.data?.racks || [],
+    updateRack: (sourceId, metadata) => saveRack.mutateAsync({ sourceId, metadata }),
+    thresholds,
+    updateThresholds: (next) => saveThresholds.mutateAsync(next),
+    statusThresholds,
+    updateStatusThresholds: (next) => saveStatusThresholds.mutateAsync(next),
+    registerSource: (source) => registerSource.mutateAsync(source),
+    level,
+    alerts: overviewQuery.data?.alerts || [],
+    events: eventsQuery.data?.events || [],
+    loading,
+    error,
+    socketConnected,
+  }), [currentSources, racksQuery.data, saveRack.mutateAsync, thresholds, saveThresholds.mutateAsync, statusThresholds, saveStatusThresholds.mutateAsync, registerSource.mutateAsync,overviewQuery.data, eventsQuery.data, loading, error, socketConnected])
   return <MonitorCtx.Provider value={value}>{children}</MonitorCtx.Provider>
 }
+
 export const useMonitor = () => useContext(MonitorCtx)

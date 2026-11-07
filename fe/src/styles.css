@@ -111,11 +111,13 @@ h1, h2, h3, h4 { margin: 0; font-weight: 500; color: var(--navy); }
 .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }
 .legend i { width: 18px; height: 4px; border-radius: 2px; display: inline-block; }
-.tip { background: #fff; border-radius: 10px; box-shadow: 0 8px 24px rgba(16,24,40,.14); padding: 12px 14px; font-size: 12.5px; min-width: 170px; }
-.tip strong { display: block; margin-bottom: 8px; }
-.tip div { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.tip { color: #101820; background: #fff; border: 1px solid #cbd5df; border-radius: 10px; box-shadow: 0 8px 24px rgba(16,24,40,.2); padding: 12px 14px; font-size: 12.5px; min-width: 190px; }
+.tip strong { display: block; color: #101820; margin-bottom: 8px; font-weight: 700; }
+.tip .tip-row { display: flex; align-items: center; gap: 8px; margin-top: 5px; color: #263442; }
+.tip .tip-row.is-empty { color: #4b5563; }
 .tip i { width: 14px; height: 3px; border-radius: 2px; }
-.tip b { margin-left: auto; font-variant-numeric: tabular-nums; }
+.tip b { margin-left: auto; color: #101820; font-variant-numeric: tabular-nums; }
+.tip small { display: block; margin-top: 8px; color: #374151; }
 
 /* ---------- ringkasan ---------- */
 .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 22px; }

@@ -1,81 +1,27 @@
 import { useState } from 'react'
-import { Info } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { Card, PageHead } from '../components/ui'
+import { SourceStatus } from '../components/telemetry'
 import { useMonitor } from '../context/MonitorContext'
-import { Card, Legend, Measured, PageHead, Skel, Tabs } from '../components/ui'
-import { LoadChart, COLORS } from '../components/charts'
-import { bytes, dateTime, num, pct } from '../lib/format'
-import { RANGES, useRange } from '../lib/useRange'
-import { SERVER } from '../lib/series'
-
-function LoadCard({ k, label, value, sub, t }) {
-  const { status, thresholds, level } = useMonitor()
-  const lv = level(k, value)
-  const th = thresholds[k]
-  const waiting = status === 'menunggu'
-  return (
-    <div className="card card-pad load-card">
-      <div className="load-top">
-        <div>
-          {waiting ? <Skel w={110} h={34} /> : <div className={`load-value lvl-${lv}`}>{pct(value)}</div>}
-          <div className="muted small">{label}</div>
-        </div>
-        <ul className="th-legend">
-          <li><i style={{ background: '#D97706' }} />Peringatan {th.warn}%</li>
-          <li><i style={{ background: '#DC2626' }} />Kritis {th.crit}%</li>
-          <li className="sub">{waiting ? '—' : sub}</li>
-        </ul>
-      </div>
-      <div className="meter">
-        <span className={`lvl-bg-${lv}`} style={{ width: `${waiting ? 0 : value}%` }} />
-        <i style={{ left: `${th.warn}%` }} /><i style={{ left: `${th.crit}%` }} className="crit" />
-      </div>
-      {waiting ? <p className="measured">— <span>Belum ada data</span></p> : <Measured t={t} />}
-    </div>
-  )
-}
+import { pct, dateTime } from '../lib/format'
+import { metricText } from '../lib/monitoring'
+import { providerLabel } from '../lib/sources'
 
 export default function BebanServer() {
-  const { latest, status, thresholds, source } = useMonitor()
-  const [range, setRange] = useState('1h')
-  const { rows, stepMs, res } = useRange(range)
-  const waiting = status === 'menunggu'
-  const L = latest || {}
-  const used = ((L.disk ?? 0) / 100) * SERVER.diskTotal
-  const free = SERVER.diskTotal - used
-  const fmtLabel = range === '7d' || range === '24h' ? (t) => dateTime(t) : undefined
-  const label = RANGES.find((r) => r.value === range).label
-
-  return (
-    <>
-      <PageHead
-        title="Beban Server"
-        sub={`Penggunaan resource server ${source.name} secara real-time.`}
-        right={<Tabs value={range} onChange={setRange} options={RANGES} />}
-      />
-      <div className="grid-3">
-        <LoadCard k="cpu" label="CPU" value={L.cpu} sub={`${SERVER.cores} inti logis`} t={L.t} />
-        <LoadCard k="ram" label="RAM" value={L.ram} sub={`${bytes((L.ram / 100) * SERVER.ramTotal, 1)} dari 2 GB`} t={L.t} />
-        <LoadCard k="disk" label={`Disk ${source.fs}`} value={L.disk} sub={`${num(used / 1024 ** 3)} GB terpakai dari 60 GB`} t={L.t} />
-      </div>
-      <div className="grid-main">
-        <Card title="Penggunaan CPU & RAM" sub={`Persentase · ${label} terakhir · Resolusi: ${res}`} right={<Legend items={[{ label: 'CPU', color: COLORS.IN }, { label: 'RAM', color: COLORS.OUT }, { label: 'Tidak ada data', color: '#D1D5DB' }]} />}>
-          {waiting ? <Skel h={340} r={10} /> : <LoadChart rows={rows} height={340} stepMs={stepMs} thresholds={thresholds} labelFmt={fmtLabel} />}
-        </Card>
-        <Card title={`Kapasitas Disk ${source.fs}`} sub={waiting ? 'Belum ada data' : `Diukur ${dateTime(L.t)} · Sumber: psutil`}>
-          {waiting ? <Skel h={180} r={10} /> : (
-            <>
-              <div className="disk-big">{num(used / 1024 ** 3)} GB <span>terpakai</span></div>
-              <div className="meter meter-lg"><span className="lvl-bg-normal" style={{ width: `${L.disk}%` }} /></div>
-              <div className="disk-3">
-                <div><strong>{num(used / 1024 ** 3)} GB</strong><span>Terpakai</span></div>
-                <div><strong>{num(free / 1024 ** 3)} GB</strong><span>Tersedia</span></div>
-                <div><strong>60 GB</strong><span>Total</span></div>
-              </div>
-            </>
-          )}
-          <div className="info-note"><Info size={16} />Ambang hanya mengubah warna tampilan, tidak mengubah nilai pengukuran.</div>
-        </Card>
-      </div>
-    </>
-  )
+  const { sources, loading, level } = useMonitor()
+  const [search, setSearch] = useState('')
+  const [provider, setProvider] = useState('')
+  const [os, setOs] = useState('')
+  const [status, setStatus] = useState('')
+  const visible = sources.filter((s) => (!provider || (s.provider || 'collector') === provider) && (!os || s.osName === os) && (!status || s.status === status) && (s.name + ' ' + s.hostname + ' ' + s.id).toLowerCase().includes(search.toLowerCase()))
+  const fresh = sources.filter((s) => s.status === 'terbaru')
+  return <>
+    <PageHead title="Resources" sub="Inventaris dan pemakaian resource seluruh collector, Proxmox, dan VPS HMPS." />
+    <div className="resource-pressure-grid">{[['cpu', 'CPU', 'cpuPercent'], ['ram', 'RAM', 'memoryPercent'], ['disk', 'Disk', 'diskPercent']].map(([key, title, field]) => { const sorted = fresh.filter((s) => s.sample?.[field] != null).sort((a, b) => b.sample[field] - a.sample[field]); return <Card key={key} title={title + ' · tekanan tertinggi'} sub="Sumber dengan sampel terbaru"><ul className="resource-ranking">{sorted.slice(0, 4).map((s) => <li key={s.id}><Link to={'/resources/' + s.id}>{s.name}</Link><div className="metric-progress"><span style={{ width: s.sample[field] + '%' }} /></div><strong>{pct(s.sample[field])}</strong></li>)}</ul>{!sorted.length && <p className="muted">Belum ada pengukuran terbaru.</p>}</Card> })}</div>
+    <Card className="resource-fleet-card"><div className="fleet-filters"><label>Cari sumber<input type="search" value={search} placeholder="Nama atau hostname" onChange={(e) => setSearch(e.target.value)} /></label><label>Penyedia<select value={provider} onChange={(e) => setProvider(e.target.value)}><option value="">Semua penyedia</option>{['collector', 'proxmox', 'hmon'].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}</select></label><label>Sistem operasi<select value={os} onChange={(e) => setOs(e.target.value)}><option value="">Semua OS</option>{[...new Set(sources.map((s) => s.osName).filter(Boolean))].map((name) => <option key={name}>{name}</option>)}</select></label><label>Status<select value={status} onChange={(e) => setStatus(e.target.value)}><option value="">Semua status</option>{[['terbaru', 'Aktif'], ['kedaluwarsa', 'Terlambat'], ['terputus', 'Terputus'], ['menunggu', 'Belum ada data'], ['berhenti', 'Berhenti'], ['offline', 'Offline']].map(([v, label]) => <option value={v} key={v}>{label}</option>)}</select></label></div>
+      <div className="resource-fleet-head"><div><h2>Resource per sumber</h2><p>Klik nama untuk grafik, riwayat, dan detail teknis.</p></div><span>{visible.length} / {sources.length} sumber</span></div>
+      <div className="table-wrap"><table className="table monitoring-table resource-table"><thead><tr><th>Sumber</th><th>Status</th><th>CPU</th><th>RAM</th><th>Disk</th><th>RX</th><th>TX</th><th>Suhu CPU</th><th>Waktu diterima</th></tr></thead><tbody>{visible.map((s) => <tr key={s.id}><td><Link className="text-link" to={'/resources/' + s.id}>{s.name}</Link><small>{providerLabel(s.provider)} · {s.osName || 'OS belum dilaporkan'}</small>{s.parentId && <small>Induk: {sources.find((p) => p.id === s.parentId)?.name || s.parentId}</small>}</td><td><SourceStatus status={s.status} /></td>{[['cpu', 'cpuPercent'], ['ram', 'memoryPercent'], ['disk', 'diskPercent']].map(([key, field]) => <td key={key} className={s.status === 'terbaru' ? 'resource-level-' + level(key, s.sample?.[field]) : ''}>{pct(s.sample?.[field])}</td>)}<td>{metricText('networkRxMbps', s.sample?.networkRxMbps)}</td><td>{metricText('networkTxMbps', s.sample?.networkTxMbps)}</td><td>{metricText('temperatureC', s.sample?.temperatureC)}</td><td>{s.lastReceivedAt ? dateTime(Date.parse(s.lastReceivedAt)) : 'Belum ada sampel'}</td></tr>)}</tbody></table></div>
+      {!visible.length && <div className="empty-state">{loading ? 'Memuat sumber…' : !sources.length ? 'Belum ada sumber terdaftar.' : 'Tidak ada sumber yang cocok dengan filter.'}</div>}
+    </Card><p className="page-footnote">Nilai terakhir dapat tetap terlihat saat sumber terputus. Suhu hanya tersedia untuk sumber yang memiliki sensor; kapasitas host dan container tidak dijumlahkan.</p>
+  </>
 }

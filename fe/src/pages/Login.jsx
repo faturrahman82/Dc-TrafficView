@@ -10,13 +10,13 @@ export default function Login() {
   const [show, setShow] = useState(false)
   const [error, setError] = useState('')
 
-  function submit(e) {
+  async function submit(e) {
     e.preventDefault()
     if (!username.trim() || !password) {
       setError('Isi nama pengguna dan kata sandi.')
       return
     }
-    const r = login(username, password)
+    const r = await login(username, password)
     if (!r.ok) {
       setError(r.message)
       setUsername('') // nama pengguna dikosongkan kembali
