@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useQueries } from '@tanstack/react-query'
-import { Download, FileBarChart, RefreshCw } from 'lucide-react'
+import { useQueries, useQuery } from '@tanstack/react-query'
+import { Database, Download, FileBarChart, RefreshCw } from 'lucide-react'
 import { api } from '../lib/api'
 import { queryKeys } from '../lib/queryClient'
 import { supportsMetric } from '../lib/sources'
 import { useMonitor } from '../context/MonitorContext'
 import { Card, PageHead } from '../components/ui'
 import { ComparisonChart } from '../components/monitoring'
-import { dateTime, fromLocalInput, toLocalInput } from '../lib/format'
+import { bytes, dateTime, fromLocalInput, toLocalInput } from '../lib/format'
 import { historyStats, mergeHistory, METRICS, metricText as formatMetricText } from '../lib/monitoring'
 
 const HOUR = 60 * 60 * 1000
@@ -34,7 +34,13 @@ export default function Reports() {
   const [from, setFrom] = useState(() => toLocalInput(Date.now() - HOUR))
   const [to, setTo] = useState(() => toLocalInput(Date.now()))
   const [exporting, setExporting] = useState(false)
+  const [databaseExporting, setDatabaseExporting] = useState(false)
   const [exportError, setExportError] = useState('')
+  const databaseExperiment = useQuery({
+    queryKey: ['report', 'database-experiment', 'last-72h'],
+    queryFn: () => api('/api/reports/databases'),
+    refetchInterval: 60_000,
+  })
   const selectedKey = selectedIds.join(',')
   const selectedSources = useMemo(() => sources.filter((source) => selectedIds.includes(source.id)), [sources, selectedKey])
   const availableMetrics = METRICS.filter((item) => selectedSources.some((source) => supportsMetric(source, item.key)))
@@ -96,6 +102,27 @@ export default function Reports() {
     finally { setExporting(false) }
   }
 
+  async function downloadDatabaseExperiment() {
+    setDatabaseExporting(true)
+    setExportError('')
+    try {
+      const response = await fetch('/api/reports/databases.xlsx', { credentials: 'include' })
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}))
+        throw new Error(body.error || 'Laporan eksperimen tidak dapat diunduh.')
+      }
+      const url = URL.createObjectURL(await response.blob())
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = 'dc-trafficview-eksperimen-10-database.xlsx'
+      document.body.append(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) { setExportError(e.message) }
+    finally { setDatabaseExporting(false) }
+  }
+
   const statsBySource = selectedSources.map((source) => ({ source, ...reportMetric(history[source.id] || [], metric) }))
   const preview = [...reportRows].reverse().slice(0, 100)
 
@@ -125,6 +152,21 @@ export default function Reports() {
         const hasValue = selectedSources.some((source) => Number.isFinite(row[metric + '_' + source.id]))
         return <tr key={row.t} className={hasValue ? '' : 'row-gap'}><td>{dateTime(row.t)}</td>{selectedSources.map((source) => <td key={source.id}>{Number.isFinite(row[metric + '_' + source.id]) ? formatMetricText(metric, row[metric + '_' + source.id]) : 'Tidak ada pengukuran'}</td>)}</tr>
       })}</tbody></table></div>}
+    </Card>
+    <Card className="history-table-card report-table-card">
+      <div className="chart-card-head">
+        <div><h3><Database size={17} style={{ verticalAlign: 'text-bottom', marginRight: 8 }} />Eksperimen 10 database</h3><p>Backend memeriksa koneksi, latensi, ukuran, dan jumlah tabel setiap 60 detik. Sampel disimpan di database aplikasi.</p></div>
+        <button className="btn btn-primary" type="button" disabled={databaseExporting || !databaseExperiment.data?.rows?.length} onClick={downloadDatabaseExperiment}><Download size={15} />{databaseExporting ? 'Menyiapkan…' : 'Unduh Excel eksperimen'}</button>
+      </div>
+      {databaseExperiment.isError && <div className="empty-state error" role="alert">{databaseExperiment.error.message}</div>}
+      {databaseExperiment.isLoading ? <div className="chart-empty">Memuat hasil eksperimen…</div> : !databaseExperiment.data?.rows?.length ? <div className="chart-empty">Belum ada sampel eksperimen. Hasil mulai tercatat saat backend berjalan.</div> : <>
+        <div className="report-filter-foot"><span>{databaseExperiment.data.rows.length} sampel terbaru ditampilkan{databaseExperiment.data.truncated ? ' (tampilan dibatasi)' : ''}</span><span>Diperbarui otomatis setiap menit · rentang 72 jam terakhir</span></div>
+        <div className="table-wrap"><table className="table monitoring-table"><thead><tr><th>Database</th><th>Sampel</th><th>Berhasil</th><th>Gagal</th><th>Ketersediaan</th><th>Rata-rata latensi</th><th>Ukuran</th><th>Tabel</th><th>Sampel terakhir</th></tr></thead><tbody>{databaseExperiment.data.targets.map((target) => {
+          const latest = [...databaseExperiment.data.rows].reverse().find((row) => row.database_name === target.databaseName)
+          return <tr key={target.databaseName}><td className="strong">{target.databaseName}</td><td>{target.samples}</td><td>{target.successes}</td><td>{target.failures}</td><td>{target.availability == null ? '—' : `${target.availability.toFixed(1)}%`}</td><td>{target.averageLatencyMs == null ? '—' : `${target.averageLatencyMs.toFixed(2)} ms`}</td><td>{target.sizeBytes == null ? '—' : bytes(target.sizeBytes)}</td><td>{target.tableCount ?? '—'}</td><td>{latest ? `${dateTime(new Date(latest.sampled_at).getTime())} · ${latest.reachable ? 'Berhasil' : 'Gagal'}` : 'Belum ada sampel'}</td></tr>
+        })}</tbody></table></div>
+        {databaseExperiment.data.rows.at(-1)?.error_message && <p className="muted small">Gangguan terakhir: {databaseExperiment.data.rows.at(-1).error_message}</p>}
+      </>}
     </Card>
   </>
 }

@@ -131,6 +131,20 @@ CREATE TABLE IF NOT EXISTS audit_log (
   KEY ix_audit_created (created_at)
 );
 
+CREATE TABLE IF NOT EXISTS database_experiment_samples (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  database_name VARCHAR(64) NOT NULL,
+  sampled_at DATETIME(3) NOT NULL,
+  reachable BOOLEAN NOT NULL,
+  latency_ms DECIMAL(10,2) NULL,
+  size_bytes BIGINT UNSIGNED NULL,
+  table_count INT UNSIGNED NULL,
+  error_message VARCHAR(255) NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  KEY ix_db_experiment_sampled (sampled_at),
+  KEY ix_db_experiment_name_time (database_name, sampled_at)
+);
+
 INSERT IGNORE INTO status_thresholds (id, fresh_ms, stale_ms) VALUES (1, 5000, 30000);
 
 INSERT IGNORE INTO monitored_sources (source_id, display_name, source_kind, disk_mount)

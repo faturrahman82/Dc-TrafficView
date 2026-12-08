@@ -10,6 +10,7 @@ import { readSources, storeSample } from './samples.js'
 import { createAgentSource, findDynamicAgentSource } from './registry.js'
 import { getStatusThresholds, saveStatusThresholds } from './statusThresholds.js'
 import { listAudit, recordAudit } from './audit.js'
+import { EXPERIMENT_DATABASES, buildDatabaseExperimentWorkbook } from './databaseExperiment.js'
 
 const MAX_HISTORY_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_HISTORY_POINTS = 1200
@@ -326,6 +327,79 @@ export function createApp({ pool, io, agentTokens, sessionMiddleware, proxmoxRea
     } catch (error) {
       if (res.headersSent) return res.end()
       if (error instanceof Error && !error.code) return res.status(400).json({ error: error.message })
+      next(error)
+    }
+  })
+
+  function databaseExperimentRange(req) {
+    const toMs = req.query.to == null ? Date.now() : Date.parse(String(req.query.to))
+    const fromMs = req.query.from == null ? toMs - 72 * 60 * 60 * 1000 : Date.parse(String(req.query.from))
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs || toMs > Date.now() + 60_000 || toMs - fromMs > MAX_HISTORY_MS) {
+      throw new Error('Rentang eksperimen harus valid dan maksimal 30 hari.')
+    }
+    return { from: new Date(fromMs), to: new Date(toMs) }
+  }
+
+  async function loadDatabaseExperiment(range, limit = 200000) {
+    const [rows] = await pool.execute(
+      `SELECT database_name, sampled_at, reachable, latency_ms, size_bytes, table_count, error_message
+       FROM database_experiment_samples WHERE sampled_at >= ? AND sampled_at < ?
+       ORDER BY sampled_at ASC, database_name ASC LIMIT ?`,
+      [range.from, range.to, limit],
+    )
+    return rows
+  }
+
+  app.get('/api/reports/databases', authRequired(pool), async (req, res, next) => {
+    try {
+      const range = databaseExperimentRange(req)
+      const [summaryRows] = await pool.execute(
+        `SELECT database_name, COUNT(*) AS sample_count, SUM(reachable = TRUE) AS success_count,
+           AVG(latency_ms) AS average_latency_ms, MAX(size_bytes) AS max_size_bytes,
+           MAX(table_count) AS table_count, MAX(sampled_at) AS last_sampled_at
+         FROM database_experiment_samples WHERE sampled_at >= ? AND sampled_at < ? GROUP BY database_name`,
+        [range.from, range.to],
+      )
+      const rows = await loadDatabaseExperiment(range, 5000)
+      const byName = new Map(summaryRows.map((row) => [row.database_name, row]))
+      res.set('Cache-Control', 'no-store').json({
+        range: { from: range.from.toISOString(), to: range.to.toISOString() },
+        intervalSeconds: 60,
+        targets: EXPERIMENT_DATABASES.map((name) => {
+          const row = byName.get(name)
+          const samples = Number(row?.sample_count || 0)
+          const successes = Number(row?.success_count || 0)
+          return {
+            databaseName: name, samples, successes, failures: samples - successes,
+            availability: samples ? successes / samples * 100 : null,
+            averageLatencyMs: row?.average_latency_ms == null ? null : Number(row.average_latency_ms),
+            sizeBytes: row?.max_size_bytes == null ? null : Number(row.max_size_bytes),
+            tableCount: row?.table_count == null ? null : Number(row.table_count),
+            lastSampledAt: row?.last_sampled_at || null,
+          }
+        }),
+        rows: rows.map((row) => ({ ...row, sampled_at: new Date(`${String(row.sampled_at).replace(' ', 'T')}Z`).toISOString(), reachable: Boolean(row.reachable) })),
+        truncated: Number(summaryRows.reduce((sum, row) => sum + Number(row.sample_count), 0)) > rows.length,
+      })
+    } catch (error) {
+      if (!error.code) return res.status(400).json({ error: error.message })
+      next(error)
+    }
+  })
+
+  app.get('/api/reports/databases.xlsx', authRequired(pool), async (req, res, next) => {
+    try {
+      const range = databaseExperimentRange(req)
+      const rows = await loadDatabaseExperiment(range)
+      if (rows.length >= 200000) return res.status(400).json({ error: 'Ekspor dibatasi 200.000 sampel; persempit rentang waktunya.' })
+      const workbook = await buildDatabaseExperimentWorkbook(rows, range)
+      const date = new Date().toISOString().slice(0, 10)
+      res.set({ 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Disposition': `attachment; filename="dc-trafficview-eksperimen-database-${date}.xlsx"`, 'Cache-Control': 'no-store' })
+      await workbook.xlsx.write(res)
+      res.end()
+    } catch (error) {
+      if (res.headersSent) return res.end()
+      if (!error.code) return res.status(400).json({ error: error.message })
       next(error)
     }
   })

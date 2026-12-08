@@ -13,6 +13,7 @@ import { recordSourceStatusAlert } from './alerts.js'
 import { createProxmoxReader } from './proxmox.js'
 import { createHmonReader } from './hmon.js'
 import { createProviderPoller } from './providers.js'
+import { createDatabaseExperimentPoller } from './databaseExperiment.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -60,6 +61,7 @@ export async function start() {
   const proxmoxReader = config.proxmox ? createProxmoxReader(config.proxmox) : null
   const hmonReader = config.hmon ? createHmonReader(config.hmon) : null
   const providerPoller = await createProviderPoller({ pool, io, proxmoxReader, hmonReader, autoStart: false })
+  const databaseExperimentPoller = createDatabaseExperimentPoller({ pool, dbConfig: config.db })
   const app = createApp({ pool, io, agentTokens: config.agentTokens, sessionMiddleware, proxmoxReader, hmonReader, providerPoller })
   const server = createServer(app)
   io.attach(server)
@@ -105,12 +107,14 @@ export async function start() {
   cleanupTimer.unref()
 
   await new Promise((resolve, reject) => {
-    server.once('error', (error) => { providerPoller.stop().finally(() => { sessionStore.close().catch(() => {}); pool.end().catch(() => {}); reject(error) }) })
+    server.once('error', (error) => { Promise.all([providerPoller.stop(), databaseExperimentPoller.stop()]).finally(() => { sessionStore.close().catch(() => {}); pool.end().catch(() => {}); reject(error) }) })
     server.listen(config.port, config.host, resolve)
   })
   console.log(`Backend berjalan pada http://${config.host}:${config.port}`)
   providerPoller.start()
+  databaseExperimentPoller.start()
   console.log(`MySQL aktif: ${config.db.host}:${config.db.port}/${config.db.database}`)
+  console.log('Eksperimen 10 database aktif; sampel dicatat setiap 60 detik.')
 
   let closing = false
   async function shutdown() {
@@ -119,6 +123,7 @@ export async function start() {
     clearInterval(statusTimer)
     clearInterval(cleanupTimer)
     await providerPoller.stop()
+    await databaseExperimentPoller.stop()
     await new Promise((resolve) => io.close(resolve))
     await sessionStore.close().catch(() => {})
     await pool.end()
